@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Unblock
+Comment=Encrypted DNS and DPI bypass for sites your ISP blocks
+Exec=python3 /usr/lib/mesale/dpi/app.py
+Icon=security-high
+Terminal=false
+Categories=Network;Settings;GTK;
+Keywords=dpi;zapret;dns;blocked;censorship;bypass;engel;
+StartupNotify=true

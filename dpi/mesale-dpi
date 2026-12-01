@@ -1,0 +1,299 @@
+#!/bin/bash
+# mesale-dpi: reach sites your ISP blocks, with encrypted DNS and zapret's DPI bypass.
+# Commands that change the system need root (the app runs them through pkexec).
+set -euo pipefail
+
+VERSION="1.0.0"
+ZAPRET_VER="v72.13"
+ZAPRET_SHA256="25c74e6c5f48963fa244c2955e76694a07c39447245a0457e2efdc74b3317e68"
+
+SHARE="${MESALE_DPI_SHARE:-/usr/share/mesale-dpi}"
+ZDIR="/opt/zapret"
+MARKER="$ZDIR/.mesale-dpi"
+IPSET="$ZDIR/ipset"
+USERLIST="$IPSET/zapret-hosts-user.txt"
+AUTOLIST="$IPSET/zapret-hosts-auto.txt"
+AUTOLOG="$IPSET/zapret-hosts-auto-debug.log"
+EXCLUDELIST="$IPSET/zapret-hosts-user-exclude.txt"
+UNIT="/etc/systemd/system/zapret.service"
+# zz- so it is read after mesale-privacy's /usr/lib/systemd/resolved.conf.d/mesale.conf,
+# which sets DNSOverTLS=opportunistic: the file whose name sorts last wins.
+RESOLVED_DROPIN="/etc/systemd/resolved.conf.d/zz-mesale-dpi.conf"
+NM_DROPIN="/etc/NetworkManager/conf.d/90-mesale-dpi.conf"
+# Files of a hand-made setup, replaced by ours
+LEGACY_DNS="/etc/systemd/resolved.conf.d/zz-dot.conf /etc/systemd/resolved.conf.d/dot.conf /etc/NetworkManager/conf.d/90-no-isp-dns.conf"
+
+die() { echo "error: $*" >&2; exit 1; }
+say() { echo "==> $*"; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "run as root: sudo mesale-dpi $1"; }
+installed() { [ -x "$ZDIR/nfq/nfqws" ] && [ -f "$UNIT" ]; }
+# False inside the installer's chroot: there we only write files and enable units.
+running() { [ -d /run/systemd/system ] && ! systemd-detect-virt --chroot --quiet 2>/dev/null; }
+
+usage() {
+	cat <<EOF
+mesale-dpi $VERSION: encrypted DNS and DPI bypass (zapret $ZAPRET_VER)
+
+  status [--json]   Show the state
+  install           Install zapret and turn on encrypted DNS
+  uninstall         Remove everything and restore the network settings
+  on | off          Turn the DPI bypass on or off
+  dns on|off        Turn encrypted DNS on or off
+  add <site>        Add a blocked site (its subdomains are included)
+  remove <site>     Remove a site from both lists
+  list              Sites added by hand and found automatically
+  version           Show the version
+EOF
+}
+
+# ------------------------------------------------------------------ lists
+domain() {
+	# Lower case; drop scheme, path, port, a leading www. and stray dots.
+	local d="${1,,}"
+	d="${d#*://}"; d="${d%%/*}"; d="${d%%:*}"; d="${d#.}"; d="${d%.}"; d="${d#www.}"
+	[[ "$d" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$ ]] || die "not a site name: $1"
+	printf '%s' "$d"
+}
+
+entries() { [ -f "$1" ] && grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$1" || true; }
+count() { entries "$1" | wc -l; }
+has() { [ -f "$2" ] && grep -qxF "$1" "$2"; }
+
+drop() {
+	# Rewrite in place so the owner (tpws for the automatic list) stays.
+	[ -f "$2" ] || return 0
+	local rest
+	rest="$(grep -vxF "$1" "$2" || true)"
+	printf '%s\n' "$rest" | sed '/^$/d' >"$2"
+}
+
+reload() { if running && systemctl is-active --quiet zapret; then systemctl restart zapret; fi; }
+
+# ------------------------------------------------------------------ DNS
+dns_enabled() { [ -f "$RESOLVED_DROPIN" ] && [ -f "$NM_DROPIN" ]; }
+
+dns_on() {
+	install -Dm644 "$SHARE/resolved.conf" "$RESOLVED_DROPIN"
+	install -Dm644 "$SHARE/networkmanager.conf" "$NM_DROPIN"
+	# shellcheck disable=SC2086
+	rm -f $LEGACY_DNS
+	if running; then
+		systemctl restart systemd-resolved
+		systemctl reload NetworkManager 2>/dev/null || true
+		# Forget the ISP's DNS servers that DHCP already gave each link
+		local link
+		for link in /sys/class/net/*; do
+			[ "${link##*/}" = lo ] || resolvectl revert "${link##*/}" 2>/dev/null || true
+		done
+		resolvectl flush-caches 2>/dev/null || true
+	fi
+	say "encrypted DNS is on (DNS over TLS to Cloudflare and Quad9)"
+}
+
+dns_off() {
+	# shellcheck disable=SC2086
+	rm -f "$RESOLVED_DROPIN" "$NM_DROPIN" $LEGACY_DNS
+	if running; then
+		systemctl restart systemd-resolved
+		# NetworkManager hands the network's DNS to resolved again
+		systemctl restart NetworkManager 2>/dev/null || true
+		resolvectl flush-caches 2>/dev/null || true
+	fi
+	say "encrypted DNS is off (the network's DNS is used)"
+}
+
+# ------------------------------------------------------------------ install
+cmd_install() {
+	need_root install
+	local tarball="$SHARE/zapret-$ZAPRET_VER.tar.gz"
+	[ -f "$tarball" ] || die "$tarball is missing"
+	echo "$ZAPRET_SHA256  $tarball" | sha256sum -c --quiet - || die "$tarball does not match its checksum"
+	command -v nft >/dev/null || die "nftables is not installed"
+
+	# An update keeps what the person turned off
+	local update=0 bypass=1 dns=1
+	if [ -f "$MARKER" ]; then
+		update=1
+		systemctl is-enabled --quiet zapret 2>/dev/null || bypass=0
+		dns_enabled || dns=0
+	fi
+
+	TMP="$(mktemp -d)"
+	trap 'rm -rf "${TMP:-}"' EXIT
+	tar xzf "$tarball" -C "$TMP"
+	mkdir "$TMP/keep"
+	cp -a "$USERLIST" "$AUTOLIST" "$EXCLUDELIST" "$TMP/keep/" 2>/dev/null || true
+
+	if running && systemctl is-active --quiet zapret; then systemctl stop zapret; fi
+	if [ -f "$MARKER" ]; then
+		rm -rf "$ZDIR"
+	elif [ -e "$ZDIR" ]; then
+		local backup
+		backup="$ZDIR.backup-$(date +%Y%m%d-%H%M%S)"
+		mv "$ZDIR" "$backup"
+		say "an existing $ZDIR was moved to $backup; its site lists were kept"
+	fi
+
+	say "installing zapret $ZAPRET_VER in $ZDIR"
+	cp -a "$TMP/zapret-$ZAPRET_VER" "$ZDIR"
+	chown -R root:root "$ZDIR"
+	install -m644 "$SHARE/zapret.conf" "$ZDIR/config"
+	(cd "$ZDIR" && ./install_bin.sh >/dev/null) || die "zapret has no binaries for this machine"
+
+	local keep="$TMP/keep"
+	if [ -f "$keep/zapret-hosts-user.txt" ]; then cp "$keep/zapret-hosts-user.txt" "$USERLIST"
+	else cp "$SHARE/hosts.txt" "$USERLIST"; fi
+	if [ -f "$keep/zapret-hosts-user-exclude.txt" ]; then cp "$keep/zapret-hosts-user-exclude.txt" "$EXCLUDELIST"
+	else cp "$ZDIR/ipset/zapret-hosts-user-exclude.txt.default" "$EXCLUDELIST"; fi
+	if [ -f "$keep/zapret-hosts-auto.txt" ]; then cp "$keep/zapret-hosts-auto.txt" "$AUTOLIST"; fi
+
+	# nfqws drops to the tpws user and must be able to write the automatic list
+	id tpws >/dev/null 2>&1 || adduser --quiet --system --no-create-home --disabled-login tpws
+	touch "$AUTOLIST" "$AUTOLOG"
+	chown tpws "$AUTOLIST" "$AUTOLOG"
+	chmod 644 "$USERLIST" "$EXCLUDELIST" "$AUTOLIST" "$AUTOLOG"
+	echo "$VERSION" >"$MARKER"
+
+	install -m644 "$ZDIR/init.d/systemd/zapret.service" "$UNIT"
+	if [ "$bypass" = 1 ]; then
+		if running; then
+			systemctl daemon-reload
+			systemctl enable --now zapret >/dev/null 2>&1 || die "zapret did not start (journalctl -u zapret)"
+		else
+			systemctl enable zapret >/dev/null 2>&1
+		fi
+		say "DPI bypass is on; it only touches blocked sites"
+	else
+		running && systemctl daemon-reload
+		say "DPI bypass stays off, as it was"
+	fi
+
+	if [ "$dns" = 1 ]; then dns_on; else say "encrypted DNS stays off, as it was"; fi
+	if [ "$update" = 1 ]; then say "updated"; else say "installed"; fi
+}
+
+cmd_uninstall() {
+	need_root uninstall
+	if [ -f "$UNIT" ]; then
+		if running; then systemctl disable --now zapret >/dev/null 2>&1 || true
+		else systemctl disable zapret >/dev/null 2>&1 || true; fi
+		rm -f "$UNIT"
+		running && systemctl daemon-reload
+	fi
+	running && nft delete table inet zapret 2>/dev/null || true
+	if [ -f "$MARKER" ]; then
+		rm -rf "$ZDIR"
+	elif [ -d "$ZDIR" ]; then
+		say "$ZDIR was not installed by mesale-dpi; left as it is"
+	fi
+	if dns_enabled; then dns_off; else rm -f "$RESOLVED_DROPIN" "$NM_DROPIN"; fi
+	say "removed"
+}
+
+# ------------------------------------------------------------------ switches
+cmd_bypass() {
+	need_root "$1"
+	installed || die "not installed: sudo mesale-dpi install"
+	if [ "$1" = on ]; then
+		systemctl enable --now zapret >/dev/null
+		say "DPI bypass is on"
+	else
+		systemctl disable --now zapret >/dev/null
+		say "DPI bypass is off"
+	fi
+}
+
+cmd_dns() {
+	need_root dns
+	case "${1:-}" in
+		on) dns_on ;;
+		off) dns_off ;;
+		*) die "usage: mesale-dpi dns on|off" ;;
+	esac
+}
+
+cmd_add() {
+	need_root add
+	installed || die "not installed: sudo mesale-dpi install"
+	[ -n "${1:-}" ] || die "usage: mesale-dpi add <site>"
+	local d
+	d="$(domain "$1")"
+	if has "$d" "$USERLIST"; then say "$d is already on the list"; return; fi
+	echo "$d" >>"$USERLIST"
+	reload
+	say "$d added"
+}
+
+cmd_remove() {
+	need_root remove
+	installed || die "not installed"
+	[ -n "${1:-}" ] || die "usage: mesale-dpi remove <site>"
+	local d
+	d="$(domain "$1")"
+	has "$d" "$USERLIST" || has "$d" "$AUTOLIST" || die "$d is not on a list"
+	drop "$d" "$USERLIST"
+	drop "$d" "$AUTOLIST"
+	reload
+	say "$d removed"
+}
+
+cmd_list() {
+	echo "# Added by hand"
+	entries "$USERLIST"
+	echo
+	echo "# Found automatically"
+	entries "$AUTOLIST"
+}
+
+# ------------------------------------------------------------------ status
+json_string() { local s="${1//\\/\\\\}"; printf '"%s"' "${s//\"/\\\"}"; }
+
+json_list() {
+	local first=1 line
+	printf '['
+	while IFS= read -r line; do
+		[ "$first" = 1 ] || printf ','
+		json_string "$line"
+		first=0
+	done < <(entries "$1")
+	printf ']'
+}
+
+cmd_status() {
+	local inst=false active=false enabled=false dns=false tls
+	installed && inst=true
+	systemctl is-active --quiet zapret 2>/dev/null && active=true
+	systemctl is-enabled --quiet zapret 2>/dev/null && enabled=true
+	dns_enabled && dns=true
+	tls="$(resolvectl dnsovertls 2>/dev/null | awk -F': ' '/^Global/ { print $2 }')"
+	tls="${tls:-unknown}"
+
+	if [ "${1:-}" = --json ]; then
+		printf '{"version":%s,"zapret":%s,"installed":%s,"active":%s,"enabled":%s,"dns":%s,"dot":%s,"user":%s,"auto":%s}\n' \
+			"$(json_string "$VERSION")" "$(json_string "$ZAPRET_VER")" "$inst" "$active" "$enabled" "$dns" \
+			"$(json_string "$tls")" "$(json_list "$USERLIST")" "$(json_list "$AUTOLIST")"
+		return
+	fi
+	echo "mesale-dpi $VERSION (zapret $ZAPRET_VER)"
+	echo "  installed       $inst"
+	echo "  DPI bypass      $([ "$active" = true ] && echo on || echo off)$([ "$enabled" = true ] && echo ', starts at boot')"
+	echo "  encrypted DNS   $([ "$dns" = true ] && echo on || echo off) (DNSOverTLS=$tls)"
+	echo "  added by hand   $(count "$USERLIST") sites"
+	echo "  found by itself $(count "$AUTOLIST") sites"
+}
+
+command="${1:-status}"
+shift || true
+case "$command" in
+	status) cmd_status "$@" ;;
+	install) cmd_install ;;
+	uninstall) cmd_uninstall ;;
+	on | off) cmd_bypass "$command" ;;
+	dns) cmd_dns "$@" ;;
+	add) cmd_add "$@" ;;
+	remove) cmd_remove "$@" ;;
+	list) cmd_list ;;
+	version | --version) echo "mesale-dpi $VERSION (zapret $ZAPRET_VER)" ;;
+	help | -h | --help) usage ;;
+	*) usage >&2; exit 2 ;;
+esac
