@@ -265,7 +265,7 @@ cmd_status() {
 	systemctl is-active --quiet zapret 2>/dev/null && active=true
 	systemctl is-enabled --quiet zapret 2>/dev/null && enabled=true
 	dns_enabled && dns=true
-	tls="$(resolvectl dnsovertls 2>/dev/null | awk -F': ' '/^Global/ { print $2 }')"
+	tls="$(resolvectl dnsovertls 2>/dev/null | awk -F': ' '/^Global/ { print $2 }' || true)"
 	tls="${tls:-unknown}"
 
 	if [ "${1:-}" = --json ]; then
